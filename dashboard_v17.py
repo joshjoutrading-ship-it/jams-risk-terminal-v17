@@ -607,16 +607,22 @@ def classify_risk_state(modules: dict, v1_sig: pd.DataFrame, as_of: pd.Timestamp
 
     cot_z    = _latest(modules["COT_SP500"], "Z", as_of) if "COT_SP500" in modules else np.nan
 
-    v1x = v1_sig[v1_sig.index <= as_of]
-    if v1x.empty:
+    if v1_sig.empty:
         v1_credit = v1_fx = v1_breadth = v1_def = np.nan
         v1_mean = np.nan
     else:
-        v1_credit  = v1x["HYG_TLT_SIGNAL"].iloc[-1]
-        v1_fx      = v1x["USD_JPY_SIGNAL"].iloc[-1]
-        v1_breadth = v1x["RSP_SPY_SIGNAL"].iloc[-1]
-        v1_def     = v1x["XLU_XLK_SIGNAL"].iloc[-1]
-        v1_mean    = np.nanmean([v1_credit, v1_fx, v1_breadth, v1_def])
+        v1_sig = v1_sig.copy()
+        v1_sig.index = pd.to_datetime(v1_sig.index)
+        v1x = v1_sig[v1_sig.index <= as_of]
+        if v1x.empty:
+            v1_credit = v1_fx = v1_breadth = v1_def = np.nan
+            v1_mean = np.nan
+        else:
+            v1_credit  = v1x["HYG_TLT_SIGNAL"].iloc[-1]
+            v1_fx      = v1x["USD_JPY_SIGNAL"].iloc[-1]
+            v1_breadth = v1x["RSP_SPY_SIGNAL"].iloc[-1]
+            v1_def     = v1x["XLU_XLK_SIGNAL"].iloc[-1]
+            v1_mean    = np.nanmean([v1_credit, v1_fx, v1_breadth, v1_def])
 
     HI = 70.0
     OK = 55.0
@@ -861,6 +867,231 @@ def render_custom_dashboard(chart_registry: dict):
             chart_registry[name]()
             st.markdown("<div class='hr'></div>", unsafe_allow_html=True)
 
+# =========================
+# Workflow Modules
+# =========================
+def module_signal_frame(modules: dict) -> pd.DataFrame:
+    rows = []
+    for name, df in modules.items():
+        if "SIGNAL" in df.columns:
+            rows.append(df["SIGNAL"].rename(name))
+    if not rows:
+        return pd.DataFrame()
+    out = pd.concat(rows, axis=1).sort_index().ffill()
+    out["COMPOSITE"] = out.mean(axis=1, skipna=True)
+    return out
+
+def build_v1_proxy_frame(start: date, end: date) -> pd.DataFrame:
+    px = fetch_yf_prices(["HYG", "TLT", "UUP", "FXY", "RSP", "SPY", "XLU", "XLK"], start, end).ffill()
+    required = ["HYG", "TLT", "UUP", "FXY", "RSP", "SPY", "XLU", "XLK"]
+    missing = [c for c in required if c not in px.columns]
+    if missing:
+        raise ValueError(f"Missing proxy prices: {', '.join(missing)}")
+    return pd.concat([
+        (px["HYG"] / px["TLT"]).rename("HYG_TLT"),
+        (px["UUP"] / px["FXY"]).rename("USD_JPY_PROXY"),
+        (px["RSP"] / px["SPY"]).rename("RSP_SPY"),
+        (px["XLU"] / px["XLK"]).rename("XLU_XLK"),
+    ], axis=1).dropna()
+
+@st.cache_data(ttl=900)
+def fetch_backtest_prices(start: date, end: date, tickers: tuple[str, ...]) -> pd.DataFrame:
+    return fetch_yf_prices(list(tickers), start, end).ffill()
+
+def build_risk_state_history(modules: dict, v1_sig: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    sig = module_signal_frame(modules)
+    if sig.empty:
+        return pd.DataFrame(columns=["STATE", "STATE_NAME", "COMPOSITE"])
+    dates = sig.loc[(sig.index >= pd.to_datetime(start)) & (sig.index <= pd.to_datetime(end))].index
+    rows = []
+    for dt in pd.DatetimeIndex(sorted(pd.unique(dates))).normalize():
+        risk_state = classify_risk_state(modules, v1_sig, pd.Timestamp(dt))
+        comp = sig.loc[sig.index <= dt, "COMPOSITE"].dropna()
+        rows.append({
+            "DATE": pd.Timestamp(dt),
+            "STATE": risk_state["code"],
+            "STATE_NAME": risk_state["name"],
+            "COMPOSITE": float(comp.iloc[-1]) if not comp.empty else np.nan,
+        })
+    if not rows:
+        return pd.DataFrame(columns=["STATE", "STATE_NAME", "COMPOSITE"])
+    return pd.DataFrame(rows).set_index("DATE")
+
+def _format_signal_delta(current: float, prior: float) -> str:
+    if pd.isna(current) or pd.isna(prior):
+        return "n/a"
+    delta = current - prior
+    return f"{'+' if delta >= 0 else ''}{delta:.1f}"
+
+def build_morning_brief_text(state: dict, snap_df: pd.DataFrame, signal_frame: pd.DataFrame, as_of: date) -> str:
+    lines = [
+        f"JAMS CAPITAL DAILY RISK BRIEF | {as_of.strftime('%Y-%m-%d')}",
+        "",
+        f"RISK STATE: STATE {state['code']} - {state['name']}",
+        f"KEY DRIVERS: {state['key_drivers']}",
+    ]
+    for item in state.get("amplifiers", []):
+        lines.append(f"AMPLIFIER: {item}")
+    if not signal_frame.empty and "COMPOSITE" in signal_frame.columns:
+        hist = signal_frame["COMPOSITE"].dropna()
+        if not hist.empty:
+            current = hist.iloc[-1]
+            prior_1d = hist.iloc[-2] if len(hist) >= 2 else np.nan
+            prior_1w = hist.iloc[-6] if len(hist) >= 6 else np.nan
+            lines += [
+                "",
+                f"COMPOSITE SIGNAL: {current / 10.0:.1f}/10",
+                f"CHANGE: 1D {_format_signal_delta(current, prior_1d)} pts | 1W {_format_signal_delta(current, prior_1w)} pts",
+            ]
+    if not snap_df.empty:
+        lines += ["", "TOP PRESSURE MODULES:"]
+        for _, row in snap_df.sort_values("SIGNAL(0-100)", ascending=False).head(3).iterrows():
+            sig = row["SIGNAL(0-100)"]
+            z = row["Z"]
+            sig_txt = "n/a" if pd.isna(sig) else f"{sig:.1f}"
+            z_txt = "n/a" if pd.isna(z) else f"{z:.2f}"
+            lines.append(f"- {row['MODULE']}: signal {sig_txt}, z {z_txt}, regime {row['REGIME']}")
+    lines += [
+        "",
+        "WHAT WOULD CHANGE MY MIND:",
+        "- Upgrade risk if credit, funding, and breadth pressure confirm above 70 for multiple sessions.",
+        "- Downgrade risk if HY OAS, SOFR/T-bill, and HYG/SPY pressure all remain below 55 while breadth stabilizes.",
+        "- Treat COT extremes as an amplifier, not a standalone regime signal.",
+    ]
+    return "\n".join(lines)
+
+def render_morning_brief(state: dict, snap_df: pd.DataFrame, modules: dict, as_of: date):
+    st.markdown("## MORNING BRIEF")
+    brief = build_morning_brief_text(state, snap_df, module_signal_frame(modules), as_of)
+    st.text_area("Brief", value=brief, height=360)
+    st.download_button("DOWNLOAD BRIEF", data=brief, file_name=f"jams_risk_brief_{as_of.strftime('%Y%m%d')}.txt", mime="text/plain")
+
+def render_alert_center(state: dict, snap_df: pd.DataFrame, modules: dict):
+    st.markdown("## ALERTS")
+    st.markdown("<div class='terminal-line'>Configure thresholds, then review active alerts from the current signal stack.</div>", unsafe_allow_html=True)
+    a1, a2, a3 = st.columns(3)
+    with a1:
+        state_alerts = st.multiselect("Alert on states", ["II", "III", "IV", "V", "VII"], default=["III", "IV", "V"])
+    with a2:
+        module_threshold = st.slider("Module signal threshold", 50, 95, 70, 5)
+    with a3:
+        composite_threshold = st.slider("Composite threshold", 40, 90, 60, 5)
+
+    alerts = []
+    if state["code"] in state_alerts:
+        alerts.append({"ALERT": "RISK STATE", "DETAIL": f"State {state['code']} - {state['name']}", "SEVERITY": "HIGH" if state["code"] in ["IV", "V"] else "MEDIUM"})
+    sig = module_signal_frame(modules)
+    if not sig.empty and "COMPOSITE" in sig.columns:
+        comp = sig["COMPOSITE"].dropna()
+        if not comp.empty and comp.iloc[-1] >= composite_threshold:
+            alerts.append({"ALERT": "COMPOSITE", "DETAIL": f"Composite signal {comp.iloc[-1]:.1f} >= {composite_threshold}", "SEVERITY": "HIGH"})
+        if len(comp) >= 6 and (comp.iloc[-1] - comp.iloc[-6]) >= 10:
+            alerts.append({"ALERT": "ACCELERATION", "DETAIL": f"Composite rose {comp.iloc[-1] - comp.iloc[-6]:.1f} pts over ~1 week", "SEVERITY": "MEDIUM"})
+    if not snap_df.empty:
+        hot = snap_df[pd.to_numeric(snap_df["SIGNAL(0-100)"], errors="coerce") >= module_threshold]
+        for _, row in hot.iterrows():
+            alerts.append({"ALERT": row["MODULE"], "DETAIL": f"Signal {row['SIGNAL(0-100)']:.1f}; regime {row['REGIME']}; z {row['Z']:.2f}", "SEVERITY": "MEDIUM"})
+    if alerts:
+        alert_df = pd.DataFrame(alerts)
+        st.dataframe(alert_df, use_container_width=True, hide_index=True)
+        alert_text = "\n".join([f"[{r['SEVERITY']}] {r['ALERT']}: {r['DETAIL']}" for r in alerts])
+        st.download_button("DOWNLOAD ALERT LOG", data=alert_text, file_name="jams_active_alerts.txt", mime="text/plain")
+    else:
+        st.success("No active alerts under the selected thresholds.")
+
+def render_state_timeline(regime_df: pd.DataFrame):
+    st.markdown("## RISK STATE TIMELINE")
+    if regime_df.empty:
+        st.info("Risk-state history is unavailable for this range.")
+        return
+    state_order = {"I": 1, "II": 2, "III": 3, "VII": 3.5, "IV": 4, "V": 5}
+    plot_df = regime_df.copy()
+    plot_df["STATE_LEVEL"] = plot_df["STATE"].map(state_order)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=plot_df.index,
+        y=plot_df["STATE_LEVEL"],
+        mode="lines",
+        line=dict(color="#FF9500", width=3, shape="hv"),
+        customdata=np.stack([plot_df["STATE"], plot_df["STATE_NAME"], plot_df["COMPOSITE"]], axis=-1),
+        hovertemplate="%{x|%Y-%m-%d}<br>State %{customdata[0]} - %{customdata[1]}<br>Composite %{customdata[2]:.1f}<extra></extra>",
+        name="Risk State",
+    ))
+    fig.update_layout(
+        plot_bgcolor="#000000",
+        paper_bgcolor="#000000",
+        font=dict(color="#FFFFFF", family="IBM Plex Mono", size=10),
+        height=420,
+        margin=dict(l=40, r=40, t=30, b=40),
+        yaxis=dict(title="Risk State", tickmode="array", tickvals=list(state_order.values()), ticktext=[f"State {c}" for c in state_order.keys()], gridcolor="#333333"),
+        xaxis=dict(showgrid=True, gridcolor="#333333", rangeslider=dict(visible=True)),
+    )
+    st_plotly(fig, "state_timeline")
+    latest_state = regime_df["STATE"].iloc[-1]
+    days_in_state = int((regime_df["STATE"] == latest_state).iloc[::-1].cumprod().sum())
+    st.markdown(f"<div class='terminal-line'>CURRENT RUN: State {latest_state} has persisted for {days_in_state} observed sessions.</div>", unsafe_allow_html=True)
+
+def render_regime_backtest(regime_df: pd.DataFrame, start: date, end: date):
+    st.markdown("## REGIME BACKTEST")
+    if regime_df.empty:
+        st.info("Risk-state history is unavailable for this range.")
+        return
+    b1, b2 = st.columns([1, 2])
+    with b1:
+        horizon = st.selectbox("Forward return horizon", [21, 63, 126], index=1, format_func=lambda x: f"{x} trading days")
+    with b2:
+        tickers = st.multiselect("Assets", ["SPY", "QQQ", "HYG", "TLT", "GLD", "UUP"], default=["SPY", "QQQ", "HYG", "TLT"])
+    if not tickers:
+        st.info("Select at least one asset.")
+        return
+    prices = fetch_backtest_prices(start, end + timedelta(days=260), tuple(tickers))
+    available = [t for t in tickers if t in prices.columns]
+    if not available:
+        st.info("No backtest price data available for the selected assets.")
+        return
+    fwd = prices[available].shift(-horizon) / prices[available] - 1.0
+    joined = regime_df[["STATE", "STATE_NAME"]].join(fwd, how="inner").dropna(how="all", subset=available)
+    rows = []
+    for state_code, group in joined.groupby("STATE"):
+        for ticker in available:
+            vals = group[ticker].dropna()
+            if vals.empty:
+                continue
+            rows.append({
+                "STATE": state_code,
+                "ASSET": ticker,
+                "OBS": int(vals.count()),
+                "AVG FWD RETURN": vals.mean(),
+                "MEDIAN FWD RETURN": vals.median(),
+                "HIT RATE": (vals > 0).mean(),
+                "WORST": vals.min(),
+            })
+    if not rows:
+        st.info("Not enough forward data for this horizon.")
+        return
+    result = pd.DataFrame(rows).sort_values(["STATE", "ASSET"])
+    display = result.copy()
+    for col in ["AVG FWD RETURN", "MEDIAN FWD RETURN", "HIT RATE", "WORST"]:
+        display[col] = (display[col] * 100).map(lambda x: f"{x:.1f}%")
+    st.dataframe(display, use_container_width=True, hide_index=True)
+    fig = go.Figure()
+    for ticker in available:
+        sub = result[result["ASSET"] == ticker]
+        fig.add_trace(go.Bar(x=sub["STATE"], y=sub["AVG FWD RETURN"] * 100, name=ticker))
+    fig.update_layout(
+        title=dict(text=f"Average Forward Return by Risk State ({horizon}D)", x=0.5, font=dict(color="#FF9500", family="IBM Plex Mono", size=14)),
+        plot_bgcolor="#000000",
+        paper_bgcolor="#000000",
+        font=dict(color="#FFFFFF", family="IBM Plex Mono", size=10),
+        height=420,
+        margin=dict(l=40, r=40, t=60, b=40),
+        barmode="group",
+        xaxis=dict(title="Risk State", gridcolor="#333333"),
+        yaxis=dict(title="Avg Forward Return (%)", gridcolor="#333333"),
+        legend=dict(bgcolor="rgba(0,0,0,0.6)", bordercolor="#FF9500", borderwidth=1),
+    )
+    st_plotly(fig, "regime_backtest")
+
 def main():
     st.markdown("# JAMS CAPITAL RISK MANAGEMENT TERMINAL")
     st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
@@ -958,12 +1189,7 @@ def main():
     # V1 proxies (required for Policy Layer)
     # -------------------------
     try:
-        v1_px = fetch_yf_prices(["HYG", "TLT", "UUP", "FXY", "RSP", "SPY", "XLU", "XLK"], start_date, end_date).ffill()
-        v1_hyg_tlt = (v1_px["HYG"] / v1_px["TLT"]).rename("HYG_TLT")
-        v1_usd_jpy = (v1_px["UUP"] / v1_px["FXY"]).rename("USD_JPY_PROXY")
-        v1_rsp_spy = (v1_px["RSP"] / v1_px["SPY"]).rename("RSP_SPY")
-        v1_def = (v1_px["XLU"] / v1_px["XLK"]).rename("XLU_XLK")
-        v1_df = pd.concat([v1_hyg_tlt, v1_usd_jpy, v1_rsp_spy, v1_def], axis=1).dropna()
+        v1_df = build_v1_proxy_frame(start_date, end_date)
     except Exception as e:
         # Keep the app running even if Yahoo fetch is temporarily unavailable
         v1_df = pd.DataFrame()
@@ -980,18 +1206,11 @@ def main():
     render_policy_block(state)
     render_policy_appendix_expander()
 
-# -------------------------
-    # V1 proxy tabs (excluding VIX and forward risk score, per your request)
-    # -------------------------
-    v1_px = fetch_yf_prices(["HYG", "TLT", "UUP", "FXY", "RSP", "SPY", "XLU", "XLK"], start_date, end_date).ffill()
-    v1_hyg_tlt = (v1_px["HYG"] / v1_px["TLT"]).rename("HYG_TLT")
-    v1_usd_jpy = (v1_px["UUP"] / v1_px["FXY"]).rename("USD_JPY_PROXY")
-    v1_rsp_spy = (v1_px["RSP"] / v1_px["SPY"]).rename("RSP_SPY")
-    v1_def = (v1_px["XLU"] / v1_px["XLK"]).rename("XLU_XLK")
-
-    v1_df = pd.concat([v1_hyg_tlt, v1_usd_jpy, v1_rsp_spy, v1_def], axis=1).dropna()
-
     tabs = st.tabs([
+        "MORNING BRIEF",
+        "ALERTS",
+        "REGIME BACKTEST",
+        "STATE TIMELINE",
         "CUSTOM DASHBOARD",
         "CREDIT STRESS HYG/TLT (V1)",
         "CURRENCY STRESS USD/JPY (V1)",
@@ -1007,35 +1226,48 @@ def main():
     
     # Build chart registry for standard tabs and the Custom Dashboard
     chart_registry = build_chart_registry(v1_df, modules, int(z_window))
+    regime_df = build_risk_state_history(modules, v1_sig, start_date, end_date)
 
     with tabs[0]:
-        render_custom_dashboard(chart_registry)
+        render_morning_brief(state, snap_df, modules, end_date)
 
     with tabs[1]:
-        chart_registry["CREDIT STRESS HYG/TLT (V1)"]()
+        render_alert_center(state, snap_df, modules)
 
     with tabs[2]:
-        chart_registry["CURRENCY STRESS USD/JPY (V1)"]()
+        render_regime_backtest(regime_df, start_date, end_date)
 
     with tabs[3]:
-        chart_registry["MARKET BREADTH RSP/SPY (V1)"]()
+        render_state_timeline(regime_df)
 
     with tabs[4]:
-        chart_registry["DEFENSIVE ROTATION XLU/XLK (V1)"]()
+        render_custom_dashboard(chart_registry)
 
     with tabs[5]:
-        chart_registry["HY OAS (FRED)"]()
+        chart_registry["CREDIT STRESS HYG/TLT (V1)"]()
 
     with tabs[6]:
-        chart_registry["HYG/SPY"]()
+        chart_registry["CURRENCY STRESS USD/JPY (V1)"]()
 
     with tabs[7]:
-        chart_registry["SOFR - 3M T-Bill"]()
+        chart_registry["MARKET BREADTH RSP/SPY (V1)"]()
 
     with tabs[8]:
-        chart_registry["10Y Breakeven"]()
+        chart_registry["DEFENSIVE ROTATION XLU/XLK (V1)"]()
 
     with tabs[9]:
+        chart_registry["HY OAS (FRED)"]()
+
+    with tabs[10]:
+        chart_registry["HYG/SPY"]()
+
+    with tabs[11]:
+        chart_registry["SOFR - 3M T-Bill"]()
+
+    with tabs[12]:
+        chart_registry["10Y Breakeven"]()
+
+    with tabs[13]:
         chart_registry["COT S&P 500"]()
         st.markdown("<div class='terminal-line'>COT is weekly (reported by CFTC). For visualization and scoring, values are forward-filled to daily frequency.</div>", unsafe_allow_html=True)
 
